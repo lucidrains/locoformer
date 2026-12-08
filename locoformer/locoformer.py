@@ -815,6 +815,7 @@ class TransformerXL(Module):
         self.layers = layers
         self.norm = RMSNorm(dim) if final_norm else Identity()
 
+        self.num_residual_streams = num_residual_streams
         self.gru_layers = gru_layers
 
         # fixed window size
@@ -924,7 +925,8 @@ class TransformerXL(Module):
             # handle maybe rnn
 
             if exists(maybe_gru):
-                x, gru_hiddens = maybe_gru(x, layer_gru_cache, **cond_kwargs)
+                rnn_out, gru_hiddens = maybe_gru(x, layer_gru_cache, **cond_kwargs)
+                x = rnn_out if self.num_residual_streams > 1 else (rnn_out + x)
 
                 next_gru_hiddens.append(gru_hiddens)
 
@@ -936,7 +938,10 @@ class TransformerXL(Module):
                 not is_first_window and
                 is_mem_layer
             ):
-                x = maybe_mem(x, layer_mem_mlp)
+                if self.num_residual_streams > 1:
+                    x = maybe_mem(x, layer_mem_mlp)
+                else:
+                    x = x + maybe_mem(x, layer_mem_mlp)
 
             # attention
 
@@ -944,7 +949,8 @@ class TransformerXL(Module):
             if exists(past_segments):
                 layer_past_segments = past_segments[layer_index]
 
-            x, (next_kv_cache, values) = attn(x, **cond_kwargs, value_residual = value_residual, kv_cache = layer_kv_cache, past_segments = layer_past_segments, return_kv_cache = True, episode_ids = episode_ids, past_episode_ids = past_episode_ids)
+            attn_out, (next_kv_cache, values) = attn(x, **cond_kwargs, value_residual = value_residual, kv_cache = layer_kv_cache, past_segments = layer_past_segments, return_kv_cache = True, episode_ids = episode_ids, past_episode_ids = past_episode_ids)
+            x = attn_out if self.num_residual_streams > 1 else (attn_out + x)
 
             # handle storing of memory
 
@@ -967,7 +973,8 @@ class TransformerXL(Module):
 
             # feedforward
 
-            x = ff(x, **cond_kwargs)
+            ff_out = ff(x, **cond_kwargs)
+            x = ff_out if self.num_residual_streams > 1 else (ff_out + x)
 
             next_kv_caches.append(next_kv_cache)
             value_residual = default(value_residual, values)
@@ -2506,7 +2513,9 @@ class Locoformer(Module):
         action_rescale_range: tuple[float, float] | None = None,
         command_fn: Callable = always(None),
         rand_env_param_samplers: dict[str, Callable] | None = None,
-        latent_gene_id: int | Tensor | None = None
+        latent_gene_id: int | Tensor | None = None,
+        policy_state_transform: Callable = identity,
+        sample_action_fn: Callable | None = None
     ):
 
         if isinstance(latent_gene_id, int):
@@ -2584,7 +2593,7 @@ class Locoformer(Module):
             past_action = None
 
             while True:
-                state_for_model = state_image if use_vision else state
+                state_for_model = state_image if use_vision else policy_state_transform(state)
 
                 maybe_command = command_fn(state_for_model)
 
@@ -2605,7 +2614,10 @@ class Locoformer(Module):
 
                 rescale_range = default(action_rescale_range, self.action_rescale_ranges[env_index] if exists(self.action_rescale_ranges) and exists(env_index) else None)
 
-                action = self.unembedder.sample(action_logits, **action_select_kwargs)
+                if exists(sample_action_fn):
+                    action = sample_action_fn(action_logits)
+                else:
+                    action = self.unembedder.sample(action_logits, **action_select_kwargs)
 
                 action_log_prob = self.unembedder.log_prob(action_logits, action, concat = True, **action_select_kwargs)
 
@@ -2811,6 +2823,10 @@ class Locoformer(Module):
         if exists(past_action):
             assert self.embed_past_action
             past_action_embed = self.past_action_embedder(past_action, **action_select_kwargs)
+
+            # rollout passes a single action per env without a time axis
+            if past_action_embed.ndim < tokens.ndim:
+                past_action_embed = rearrange(past_action_embed, '... d -> ... 1 d')
 
             if is_start_of_sequence:
                 past_action_embed = pad_at_dim(past_action_embed[..., 1:, :], (1, 0), dim = -2)

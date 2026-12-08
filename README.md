@@ -153,3 +153,15 @@ This open sourced work is sponsored by [Safe Sentinel](https://www.safesentinels
     url     = {https://arxiv.org/abs/2511.05963},
 }
 ```
+
+```bibtex
+@misc{liao2026supermimicscalinghumanoidwholebody,
+    title   = {SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model},
+    author  = {Qiayuan Liao and Yiyang Shao and Junfeng Long and Kevin Zakka and Roberto Horowitz and Pieter Abbeel and Koushil Sreenath},
+    year    = {2026},
+    eprint  = {2610.28480},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2610.28480},
+}
+```

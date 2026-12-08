@@ -45,6 +45,7 @@ from locoformer.locoformer import (
     reward_torque_penalty,
     reward_alive
 )
+from locoformer.supermimic import SuperMimicTrainer
 
 from fire import Fire
 
@@ -113,6 +114,7 @@ def main(
     vectorized_env_indices = (),
     num_vectorized_envs = 16,
     cpu = False,
+    use_supermimic = False,
     use_wandb = False,
     wandb_mode = 'online',
     wandb_project = 'locoformer-animal'
@@ -121,19 +123,31 @@ def main(
     if clear_video:
         rmtree(video_folder, ignore_errors = True)
 
+    if isinstance(vectorized_env_indices, int):
+        vectorized_env_indices = (vectorized_env_indices,)
+
     if use_wandb:
         wandb.init(project = wandb_project, config = dict(locals()), mode = wandb_mode)
 
-    # possible envs
+    # 45-d markov state (qpos + qvel) for world model under supermimic
+
+    use_markov_humanoid = use_supermimic and not test_mock_reward_shaping
+    humanoid_env_kwargs = dict(
+        include_cinert_in_observation = False,
+        include_cvel_in_observation = False,
+        include_qfrc_actuator_in_observation = False,
+        include_cfrc_ext_in_observation = False,
+    ) if use_markov_humanoid else dict()
 
     envs = [
-        ('Humanoid-v5', 'humanoid', 348, 17, 0.001),
-        ('HalfCheetah-v5', 'cheetah', 17, 6, 0.05),
+        ('Humanoid-v5', 'humanoid', 45 if use_markov_humanoid else 348, 17, 0.001, humanoid_env_kwargs),
+        ('HalfCheetah-v5', 'cheetah', 17, 6, 0.05, dict()),
     ]
 
     # replays
 
     replay_buffers = dict()
+    supermimic_trainers = dict()
 
     # accelerate
 
@@ -162,7 +176,7 @@ def main(
     locoformer = Locoformer(
         embedder = dict(
             dim = 256,
-            dim_state = [348, 17],
+            dim_state = [45 if use_markov_humanoid else 348, 17],
         ),
         unembedder = dict(
             dim = 256,
@@ -206,7 +220,7 @@ def main(
         calc_gae_kwargs = dict(
             use_accelerated = False
         ),
-        state_named_config = HUMANOID_OBS_CONFIG,
+        state_named_config = None if use_markov_humanoid else HUMANOID_OBS_CONFIG,
         reward_shaping_fns = reward_shaping_fns,
         use_spo = False,
         asymmetric_spo = False,
@@ -232,16 +246,22 @@ def main(
         else:
             env_index = learn_cycle % len(envs)
 
-        env_name, env_short_name, dim_state, num_actions, env_state_pred_loss_weight = envs[env_index]
+        env_name, env_short_name, dim_state, num_actions, env_state_pred_loss_weight, env_kwargs = envs[env_index]
 
         pbar.set_description(f'environment: {env_name}')
 
         is_vectorized = env_index in vectorized_env_indices
 
         if is_vectorized:
-            env = gym.make_vec(env_name, num_envs = num_vectorized_envs, vectorization_mode = 'sync', render_mode = 'rgb_array' if use_vision else None)
+            env = gym.make_vec(
+                env_name,
+                num_envs = num_vectorized_envs,
+                vectorization_mode = 'sync',
+                render_mode = 'rgb_array' if use_vision else None,
+                **env_kwargs
+            )
         else:
-            env = gym.make(env_name, render_mode = 'rgb_array')
+            env = gym.make(env_name, render_mode = 'rgb_array', **env_kwargs)
 
             env = gym.wrappers.RecordVideo(
                 env = env,
@@ -317,12 +337,30 @@ def main(
             internal_state = derive_internal_state
         )
 
+        trainer = None
+        if use_supermimic:
+            assert not use_vision, 'SuperMimic expects raw state observations (`use_vision = False`)'
+            if env_index not in supermimic_trainers:
+                supermimic_trainers[env_index] = SuperMimicTrainer(
+                    locoformer,
+                    num_ensemble = 3,
+                    discount_factor = discount_factor,
+                    gae_lam = gae_lam,
+                    state_embed_kwargs = state_embed_kwargs,
+                    state_id_kwarg = state_id_kwarg,
+                    action_select_kwargs = action_select_kwargs
+                ).to(device)
+            trainer = supermimic_trainers[env_index]
+
         num_envs = num_vectorized_envs if is_vectorized else 1
         num_rollouts = max(num_episodes_before_learn // num_envs, 1)
 
         for _ in range(num_rollouts):
 
-            mean_cum_reward, steps_per_episode = locoformer.gather_experience_from_env_(
+            rollout_model = trainer.rollout_model if exists(trainer) else locoformer
+            rollout_extra = trainer.rollout_kwargs(action_select_kwargs) if exists(trainer) else dict()
+
+            mean_cum_reward, steps_per_episode = rollout_model.gather_experience_from_env_(
                 env,
                 replay,
                 num_envs = num_envs,
@@ -335,7 +373,8 @@ def main(
                 state_id_kwarg = state_id_kwarg,
                 env_index = env_index,
                 state_entropy_bonus_weight = state_entropy_bonus_weight,
-                embed_past_action = embed_past_action
+                embed_past_action = embed_past_action,
+                **rollout_extra
             )
 
             rolling_rewards[env_index].append(mean_cum_reward)
@@ -345,7 +384,7 @@ def main(
                 if len(env_rolling_reward) == 0:
                     continue
 
-                _, short_name, _, _, _ = envs[i]
+                _, short_name, _, _, _, _ = envs[i]
                 postfix[short_name] = f'{sum(env_rolling_reward) / len(env_rolling_reward):.2f}'
 
             pbar.set_postfix(**postfix)
@@ -367,19 +406,22 @@ def main(
 
         # learn
 
-        actor_loss, critic_loss = locoformer.learn(
-            optims,
-            accelerator,
-            replay,
-            state_embed_kwargs,
-            action_select_kwargs,
-            state_id_kwarg,
-            batch_size,
-            epochs,
-            use_vision,
-            compute_state_pred_loss,
-            env_state_pred_loss_weight
-        )
+        if exists(trainer):
+            actor_loss, critic_loss = trainer.learn(replay, accelerator = accelerator)
+        else:
+            actor_loss, critic_loss = locoformer.learn(
+                optims,
+                accelerator,
+                replay,
+                state_embed_kwargs,
+                action_select_kwargs,
+                state_id_kwarg,
+                batch_size,
+                epochs,
+                use_vision,
+                compute_state_pred_loss,
+                env_state_pred_loss_weight
+            )
 
         if use_wandb:
             wandb.log(dict(
